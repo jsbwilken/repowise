@@ -1148,6 +1148,36 @@ tests:
 | `always_run` | `[]` | Tests added to every impacted-tests selection, as written. |
 <!-- END GENERATED settings:tests -->
 
+## The `graph:` block
+
+Where the file communities behind module pages and the architecture view come
+from.
+
+```yaml
+graph:
+  communities: build   # detect (default) | build | auto
+```
+
+- `detect` partitions the dependency graph by modularity (Leiden, else Louvain).
+- `build` makes each declared build unit (a CMake target, a crate, a workspace
+  package; see [build-units.md](../architecture/build-units.md)) one community,
+  named after the unit and never split for size. Files no unit owns are
+  detected among themselves, and the algorithm reads e.g. `cmake+louvain`. A
+  unit rooted at the repository root spans everything, so its files are
+  detected too. A file several units own goes to the unit most of its linked
+  files are in.
+- `auto` reads the build units when at least two of them own at least half the
+  production files, and detects otherwise.
+
+Test and example files join the community of the production files they link
+to under every setting. Changing the setting rebuilds the index.
+
+<!-- BEGIN GENERATED settings:graph (python scripts/gen_config_docs.py) -->
+| Key | Default | Values | What it does |
+|-----|---------|--------|--------------|
+| `communities` | `detect` | `detect`, `build`, `auto` | Where file communities come from: detect (modularity), build (one per declared build unit, detection for the rest) or auto (build when the units own at least half the production files). |
+<!-- END GENERATED settings:graph -->
+
 ## The `health-rules.json` file
 
 A separate JSON file tuning code-health biomarkers: which run, their severity,

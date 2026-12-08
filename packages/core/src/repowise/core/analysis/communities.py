@@ -5,6 +5,10 @@ Supports both file-level and symbol-level community detection with:
 - Oversized community splitting (second pass on communities >25% of graph)
 - Cohesion scoring (intra-community edge density)
 - Heuristic labeling (dominant directory / keyword analysis)
+
+With ``graph.communities: build`` (or ``auto``) the declared build units
+(``repowise.core.build_units``) make the file partition instead: each unit is
+one community named after it, and detection places only the files no unit owns.
 """
 
 from __future__ import annotations
@@ -13,7 +17,8 @@ import functools
 import hashlib
 import inspect
 from collections import Counter
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -33,6 +38,8 @@ from repowise.core.test_paths import is_test_related_path
 # networkx costs ~0.35 s to import; readers of ``has_community`` never build a graph.
 if TYPE_CHECKING:
     import networkx as nx
+
+    from repowise.core.build_units import BuildUnitIndex
 
 log = structlog.get_logger(__name__)
 
@@ -211,9 +218,15 @@ def _split_oversized(
     communities: dict[int, list[str]],
     max_fraction: float = _MAX_COMMUNITY_FRACTION,
     min_split_size: int = _MIN_SPLIT_SIZE,
+    total: int | None = None,
 ) -> list[list[str]]:
-    """Split any community exceeding max_fraction of total nodes."""
-    total = sum(len(v) for v in communities.values())
+    """Split any community exceeding *max_fraction* of *total* nodes.
+
+    *total* defaults to the nodes in *communities*; a caller partitioning
+    part of a graph passes the whole graph's count.
+    """
+    if total is None:
+        total = sum(len(v) for v in communities.values())
     max_size = max(min_split_size, int(total * max_fraction))
 
     result: list[list[str]] = []
@@ -644,15 +657,25 @@ def split_file_nodes(graph: nx.DiGraph) -> FileSplit:
 
 
 def file_community_input(
-    graph: nx.DiGraph, repo_name: str | None = None, files: FileSplit | None = None
+    graph: nx.DiGraph,
+    repo_name: str | None = None,
+    files: FileSplit | None = None,
+    units: UnitPartition | None = None,
 ) -> FileCommunityInput:
-    """:class:`FileCommunityInput` of *graph*; *files* is its :func:`split_file_nodes`."""
+    """:class:`FileCommunityInput` of *graph*; *files* is its :func:`split_file_nodes`.
+
+    *units* is the build partition detection will follow, when any: each
+    file's unit is part of its node, so a file changing unit, or the units
+    being read or not, counts as a changed node.
+    """
     from repowise.core.ingestion.graph._centrality_cache import fingerprints
 
     files = files or split_file_nodes(graph)
     file_nodes, non_core = files.nodes, files.non_core
     file_set = frozenset(file_nodes)
     node_items = [f"{n}\0{non_core[n]}\0{graph.nodes[n].get('language')}" for n in file_nodes]
+    if units is not None:
+        node_items = [f"{item}\0{units.owner_item(n)}" for item, n in zip(node_items, file_nodes, strict=True)]
     edge_items = sorted(
         f"{u}\0{v}\0{d.get('edge_type', '<absent>')}"
         for u, v, d in graph.edges(file_nodes, data=True)
@@ -668,24 +691,31 @@ def file_community_input(
 
 
 def production_community_input(
-    graph: nx.DiGraph, files: FileSplit | None = None
+    graph: nx.DiGraph, files: FileSplit | None = None, units: UnitPartition | None = None
 ) -> FileCommunityInput:
     """What the production partition reads: the production files and the links between them.
 
     Test and example files are placed after the partition and never shape it,
-    so adding, removing or relinking one leaves this unchanged.
+    so adding, removing or relinking one leaves this unchanged. *units* is
+    the build partition it follows, keyed into each file as
+    :func:`file_community_input` keys it.
     """
     from repowise.core.ingestion.graph._centrality_cache import fingerprints
 
     files = files or split_file_nodes(graph)
     production = files.production
+    node_items = (
+        production
+        if units is None
+        else [f"{n}\0{units.owner_item(n)}" for n in production]
+    )
     edge_items = [f"{u}\0{v}" for u, v in files.production_edges]
     digest = hashlib.sha256(community_code_fingerprint().encode())
-    for item in (*production, "\1", *edge_items):
+    for item in (*node_items, "\1", *edge_items):
         digest.update(item.encode("utf-8", "replace"))
         digest.update(b"\n")
     return FileCommunityInput(
-        digest.hexdigest(), fingerprints(production), fingerprints(edge_items)
+        digest.hexdigest(), fingerprints(node_items), fingerprints(edge_items)
     )
 
 
@@ -696,13 +726,121 @@ class ProductionPartition:
     *assignment* is each production file's community and *algorithm* the
     partitioner that made it. *labels* names each production community before
     duplicate names are told apart; it is drawn from production members only,
-    with *generic* as the segments no label may use.
+    with *generic* as the segments no label may use. *unit_labels* names the
+    communities a build unit made, after the unit; they are never redrawn.
     """
 
     assignment: dict[str, int]
     labels: dict[int, str]
     generic: frozenset[str]
     algorithm: str
+    unit_labels: dict[int, str] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Build-unit partition
+# ---------------------------------------------------------------------------
+
+#: Values of ``graph.communities`` in ``.repowise/config.yaml``.
+COMMUNITY_SOURCES = ("detect", "build", "auto")
+
+# Share of production files build units must own before ``auto`` reads them.
+_AUTO_MIN_COVERAGE = 0.5
+
+
+def community_source(repo_config: Mapping[str, Any]) -> str:
+    """``graph.communities`` of a loaded ``.repowise/config.yaml``; ``detect`` when unset.
+
+    ``detect`` partitions by modularity alone, ``build`` makes each declared
+    build unit a community, and ``auto`` does so when the units own enough
+    of the repository. Raises ``ValueError`` naming what is wrong.
+    """
+    block = repo_config.get("graph")
+    if block is None:
+        return "detect"
+    if not isinstance(block, Mapping):
+        raise ValueError(f"graph must be a mapping, got {type(block).__name__}.")
+    value = block.get("communities", "detect")
+    if value not in COMMUNITY_SOURCES:
+        raise ValueError(
+            f"graph.communities must be one of {', '.join(COMMUNITY_SOURCES)}, got {value!r}."
+        )
+    return value
+
+
+@dataclass(frozen=True)
+class UnitPartition:
+    """The production files build units place, and what each unit is called.
+
+    *owner* maps a production file to the one unit it goes to, *names* and
+    *ecosystems* key each of those units by id. A file in no unit is absent
+    from *owner* and left to detection.
+    """
+
+    owner: dict[str, str]
+    names: dict[str, str]
+    ecosystems: dict[str, str]
+
+    def owner_item(self, path: str) -> str:
+        """*path*'s unit and its name, for a partition-input fingerprint; ``""`` outside every unit."""
+        unit_id = self.owner.get(path)
+        return f"{unit_id}\0{self.names[unit_id]}" if unit_id else ""
+
+
+def unit_partition(
+    files: FileSplit, build_units: BuildUnitIndex | None, source: str
+) -> UnitPartition | None:
+    """The build units *files*' production partition follows under *source*, else ``None``.
+
+    A unit rooted at the repository root spans every file and divides none,
+    so the files only it owns stay with detection. A file several units own
+    (a header in a directory several targets declare) goes to the unit most
+    of its single-owner linked files are in, ties to the lower id. ``auto``
+    reads the units when at least two of them own at least half the
+    production files; ``build`` whenever one owns any, warning when they
+    own less.
+    """
+    if source == "detect":
+        return None
+    production = files.production
+    if build_units is None or not build_units.units or not production:
+        if source == "build":
+            log.warning("build_communities_without_build_units")
+        return None
+
+    candidates: dict[str, tuple[str, ...]] = {}
+    for path in production:
+        ids = tuple(unit.id for unit in build_units.units_owning(path) if unit.root)
+        if ids:
+            candidates[path] = ids
+    single = {path: ids[0] for path, ids in candidates.items() if len(ids) == 1}
+    linked: dict[str, list[str]] = {}
+    for u, v in files.production_edges:
+        linked.setdefault(u, []).append(v)
+        linked.setdefault(v, []).append(u)
+    owner = dict(single)
+    for path, ids in candidates.items():
+        if len(ids) > 1:
+            votes = Counter(single[n] for n in linked.get(path, ()) if single.get(n) in ids)
+            owner[path] = min(ids, key=lambda unit_id: (-votes[unit_id], unit_id))
+
+    used = sorted(set(owner.values()))
+    coverage = len(owner) / len(production)
+    if source == "auto" and (len(used) < 2 or coverage < _AUTO_MIN_COVERAGE):
+        log.info("build_communities_skipped", units=len(used), coverage=round(coverage, 3))
+        return None
+    if not used:
+        log.warning("build_communities_without_owned_files")
+        return None
+    if coverage < _AUTO_MIN_COVERAGE:
+        log.warning(
+            "build_communities_thin_coverage", units=len(used), coverage=round(coverage, 3)
+        )
+    return UnitPartition(
+        owner,
+        {unit_id: build_units.units[unit_id].name for unit_id in used},
+        {unit_id: build_units.units[unit_id].ecosystem for unit_id in used},
+    )
 
 
 def detect_file_communities(
@@ -728,6 +866,7 @@ def place_file_communities(
     repo_name: str | None = None,
     production: ProductionPartition | None = None,
     files: FileSplit | None = None,
+    units: UnitPartition | None = None,
 ) -> tuple[dict[str, int], dict[int, CommunityInfo], str, ProductionPartition]:
     """:func:`detect_file_communities` on top of a *production* partition, when given.
 
@@ -737,7 +876,9 @@ def place_file_communities(
     files, else it is set aside and detected afresh. Also returns the
     production partition the result stands on: *production* itself when it
     was used, else the one detected here. *files* is *graph*'s
-    :func:`split_file_nodes`, when the caller already has it.
+    :func:`split_file_nodes`, when the caller already has it. *units*, from
+    :func:`unit_partition`, makes each build unit one community, named after
+    it, and leaves detection the files no unit owns.
     """
     files = files or split_file_nodes(graph)
     file_nodes, non_core = files.nodes, files.non_core
@@ -764,10 +905,14 @@ def place_file_communities(
     undirected.add_nodes_from(prod_nodes)
     undirected.add_edges_from(files.production_edges)
 
-    if production is None:
-        prod_assignment, algorithm = _partition_production(undirected)
-    else:
+    unit_labels: dict[int, str] = {}
+    if production is not None:
         prod_assignment, algorithm = production.assignment, production.algorithm
+        unit_labels = production.unit_labels
+    elif units is not None:
+        prod_assignment, algorithm, unit_labels = _partition_by_units(undirected, units)
+    else:
+        prod_assignment, algorithm = _partition_production(undirected)
 
     # Assign test files to their most-related production community
     test_assignment = _assign_tests_to_communities(test_nodes, prod_assignment, graph)
@@ -776,9 +921,14 @@ def place_file_communities(
     extra_generic = _label_generic(file_nodes, repo_name)
     # A production community's label reads only its production members, so a
     # held one stands while the segments it was drawn without are the same.
-    known_labels = (
-        production.labels if production is not None and production.generic == extra_generic else {}
-    )
+    known_labels = {
+        **(
+            production.labels
+            if production is not None and production.generic == extra_generic
+            else {}
+        ),
+        **unit_labels,
+    }
     communities_info, production_labels = _community_info(
         graph, file_assignment, non_core, undirected, extra_generic, known_labels
     )
@@ -795,7 +945,7 @@ def place_file_communities(
 
     if production is None:
         production = ProductionPartition(
-            prod_assignment, production_labels, extra_generic, algorithm
+            prod_assignment, production_labels, extra_generic, algorithm, unit_labels
         )
     return file_assignment, communities_info, algorithm, production
 
@@ -873,8 +1023,14 @@ def _community_info(
     return communities_info, production_labels
 
 
-def _partition_production(undirected: nx.Graph) -> tuple[dict[str, int], str]:
-    """``({production file: community}, algorithm)`` over the production link graph."""
+def _partition_production(
+    undirected: nx.Graph, total: int | None = None
+) -> tuple[dict[str, int], str]:
+    """``({production file: community}, algorithm)`` over the production link graph.
+
+    *total* is the production file count the size cap is a fraction of, when
+    *undirected* holds only part of them.
+    """
     # Separate isolates
     isolates = [n for n in undirected.nodes() if undirected.degree(n) == 0]
     connected = [n for n in undirected.nodes() if undirected.degree(n) > 0]
@@ -896,7 +1052,7 @@ def _partition_production(undirected: nx.Graph) -> tuple[dict[str, int], str]:
         next_cid += 1
 
     # Split oversized communities
-    split_lists = _split_oversized(undirected, raw_communities)
+    split_lists = _split_oversized(undirected, raw_communities, total=total)
 
     # Re-index by size descending. The rank becomes the community id, which
     # becomes a module page's target_path, so it has to be a total order:
@@ -910,6 +1066,58 @@ def _partition_production(undirected: nx.Graph) -> tuple[dict[str, int], str]:
         for node in members:
             prod_assignment[node] = cid
     return prod_assignment, algorithm
+
+
+def _partition_by_units(
+    undirected: nx.Graph, units: UnitPartition
+) -> tuple[dict[str, int], str, dict[int, str]]:
+    """``(assignment, algorithm, labels)``: one community per build unit, detection for the rest.
+
+    A unit is one community whatever its size: the build declared it, so the
+    size cap that splits a detected community does not apply. The files no
+    unit owns are detected among themselves, capped against every production
+    file. Communities are numbered by size, then first member, as detection
+    numbers them. *labels* names each unit's community after the unit.
+    The algorithm names the ecosystems used, then the detection that placed
+    the rest when it linked any (``cmake+louvain``).
+    """
+    groups: dict[str, list[str]] = {}
+    remainder: list[str] = []
+    for node in sorted(undirected.nodes()):
+        unit_id = units.owner.get(node)
+        if unit_id is None:
+            remainder.append(node)
+        else:
+            groups.setdefault(unit_id, []).append(node)
+
+    detected = "none"
+    rest: dict[str, int] = {}
+    if remainder:
+        rest, detected = _partition_production(
+            _canonical(undirected.subgraph(remainder)), total=undirected.number_of_nodes()
+        )
+    detected_groups: dict[int, list[str]] = {}
+    for node, cid in rest.items():
+        detected_groups.setdefault(cid, []).append(node)
+
+    clusters: list[tuple[list[str], str | None]] = [
+        (members, unit_id) for unit_id, members in groups.items()
+    ]
+    clusters += [(sorted(members), None) for members in detected_groups.values()]
+    clusters.sort(key=lambda cluster: (-len(cluster[0]), min(cluster[0])))
+
+    assignment: dict[str, int] = {}
+    labels: dict[int, str] = {}
+    for cid, (members, unit_id) in enumerate(clusters):
+        for node in members:
+            assignment[node] = cid
+        if unit_id is not None:
+            labels[cid] = units.names[unit_id]
+
+    sources = sorted({units.ecosystems[unit_id] for unit_id in groups})
+    if detected != "none":
+        sources.append(detected)
+    return assignment, "+".join(sources) or "none", labels
 
 
 def file_community_labels(graph_builder: Any) -> dict[str, str]:

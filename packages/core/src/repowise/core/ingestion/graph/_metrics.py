@@ -398,14 +398,18 @@ class MetricsMixin:
             place_file_communities,
             production_community_input,
             split_file_nodes,
+            unit_partition,
         )
 
         try:
             repo_path = getattr(self, "_repo_path", None)
             repo_name = repo_path.name if repo_path else None
             files = split_file_nodes(self._graph)
+            units = unit_partition(
+                files, getattr(self, "build_units", None), self._community_source()
+            )
             key = self._community_key(
-                "file", lambda: file_community_input(self._graph, repo_name, files)
+                "file", lambda: file_community_input(self._graph, repo_name, files, units)
             )
             reuse = key and self._reusable_communities(
                 "file", key, self._churn_budget_for(len(key.nodes), len(key.edges)), False
@@ -416,11 +420,11 @@ class MetricsMixin:
                 self._community_info_cache, self._community_algo = extra
                 return self._community_cache
             prod_key = key and self._community_key(
-                "file_production", lambda: production_community_input(self._graph, files)
+                "file_production", lambda: production_community_input(self._graph, files, units)
             )
             held = self._held_production_partition(prod_key)
             assignment, info, algo, production = place_file_communities(
-                self._graph, repo_name=repo_name, production=held, files=files
+                self._graph, repo_name=repo_name, production=held, files=files, units=units
             )
             self._community_cache = assignment
             self._community_info_cache = info
@@ -447,6 +451,27 @@ class MetricsMixin:
             self._community_info_cache = {}
             self._community_algo = "failed"
         return self._community_cache
+
+    def _community_source(self) -> str:
+        """``graph.communities``: the builder's own, else the repo config's, else ``detect``.
+
+        A value the config cannot hold is logged and read as ``detect``, so a
+        typo never stops a build.
+        """
+        source = getattr(self, "community_source", None)
+        if source:
+            return source
+        repo_path = getattr(self, "_repo_path", None)
+        if repo_path is None:
+            return "detect"
+        from repowise.core.analysis.communities import community_source
+        from repowise.core.repo_config import load_repo_config
+
+        try:
+            return community_source(load_repo_config(repo_path))
+        except Exception as exc:
+            log.warning("graph_communities_setting_ignored", error=str(exc))
+            return "detect"
 
     def _held_production_partition(self, key: Any | None) -> Any | None:
         """The stored production partition a file detection may stand on, else ``None``."""

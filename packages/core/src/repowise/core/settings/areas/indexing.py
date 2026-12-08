@@ -280,4 +280,16 @@ SETTINGS: tuple[Setting, ...] = (
         # Read by the next init or update. wiki.db does not depend on it, so
         # turning it on or off rebuilds nothing (``state_only`` in repo_config).
     ),
+    _s(
+        "graph.communities",
+        "str",
+        "detect",
+        "Where file communities come from: detect (modularity), build (one per "
+        "declared build unit, detection for the rest) or auto (build when the units "
+        "own at least half the production files).",
+        choices=("detect", "build", "auto"),
+        # Read by repowise.core.analysis.communities.community_source. Every
+        # page built from communities depends on it, so a change rebuilds
+        # (``graph`` is in no CONFIG_DEPENDENCY_KEYS bucket).
+    ),
 )

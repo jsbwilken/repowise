@@ -25,6 +25,11 @@ units instead of reading a manifest. See
 
 Paths are relative to `packages/core/src/repowise/core/`.
 
+With `graph.communities: build` (or `auto`), file community detection reads
+the units too: `analysis/communities.py:unit_partition` turns the index into
+one community per unit, named after it, and detection places only the files
+no unit owns. See [CONFIG.md](../reference/CONFIG.md#the-graph-block).
+
 ## The model
 
 `BuildUnit` is a frozen dataclass:

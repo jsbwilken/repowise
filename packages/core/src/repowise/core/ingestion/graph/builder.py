@@ -191,6 +191,9 @@ class GraphBuilder(
         # Set by an update that re-scores every file: communities are detected
         # afresh instead of reusing a partition the graph has drifted from.
         self.fresh_communities: bool = False
+        # ``graph.communities`` (detect | build | auto); ``None`` reads it from
+        # the repo's ``.repowise/config.yaml`` when communities are detected.
+        self.community_source: str | None = None
 
         import pathspec
 
@@ -265,6 +268,7 @@ class GraphBuilder(
         self.__dict__.setdefault("_cycle_subgraph_cache", None)
         self.__dict__.setdefault("_centrality_subgraph_cache", None)
         self.__dict__.setdefault("fresh_communities", False)
+        self.__dict__.setdefault("community_source", None)
         self.__dict__.setdefault("_implicit_imports", {})
 
     def set_tsconfig_resolver(self, resolver: Any) -> None:

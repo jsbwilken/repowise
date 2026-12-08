@@ -136,6 +136,7 @@ BLOCKS: tuple[Block, ...] = (
     _block("contracts"),
     _block("assertions"),
     _block("tests"),
+    _block("graph"),
     Block("platform-json", lambda s: s.path == "~/.repowise/platform.json"),
     Block("provider-endpoints", lambda s: _in_file(s) and s.key.endswith(".base_url")),
     *(_env_area(area) for area in _ENV_AREA_ORDER),
